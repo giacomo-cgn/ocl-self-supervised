@@ -215,7 +215,9 @@ class Trainer():
                             self.feature_analyzer.analyze_features(encoder=self.ssl_model.get_encoder_for_eval(),
                                                                                     buffer_data=self.strategy.buffer.get_buffer_data(),
                                                                                     exp_idx=exp_idx, tr_step=mb_idx,
-                                                                                    projector=self.ssl_model.get_projector())
+                                                                                    projector=self.ssl_model.get_projector(),
+                                                                                    buffer_loss=getattr(self.strategy.buffer, 'buffer_loss', None),
+                                                                                    predictor=self.ssl_model.predictor if self.ssl_model.get_name() == 'simsiam' else None)
                         else:
                             print('>>> No buffer to analyze features') 
             

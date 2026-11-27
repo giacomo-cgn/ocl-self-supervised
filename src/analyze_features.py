@@ -1,4 +1,5 @@
 import os
+import csv
 import torch
 import numpy as np
 from tqdm import tqdm
@@ -94,7 +95,8 @@ class FeatureAnalyzer():
 
 
 
-    def analyze_features(self, encoder, buffer_data, exp_idx, tr_step, projector=None):
+    def analyze_features(self, encoder, buffer_data, exp_idx, tr_step, projector=None,
+                         buffer_loss=None, predictor=None):
 
         print(f'>>> Analyzing features deviation at step {tr_step}')
 
@@ -103,10 +105,33 @@ class FeatureAnalyzer():
         encoder.eval()
         if projector is not None:
             projector.eval()
+        if predictor is not None:
+            predictor_training = predictor.training
+            predictor.eval()
 
         with torch.no_grad():
 
-            e_buffer_metrics_dict, z_buffer_metrics_dict = self.extract_intermediate_metrics(encoder, buffer_dataloader, projector=projector)
+            e_buffer_metrics_dict, z_buffer_metrics_dict = self.extract_intermediate_metrics(
+                encoder, buffer_dataloader, projector=projector, predictor=predictor)
+
+            if buffer_loss is not None and predictor is not None and self.e_save_pth is not None:
+                # shuffle=False keeps these rows aligned with the stored buffer losses.
+                rows = torch.stack((
+                    torch.as_tensor(buffer_loss).detach().cpu().reshape(-1),
+                    z_buffer_metrics_dict['loss'],
+                    e_buffer_metrics_dict['per_sample_std'],
+                    e_buffer_metrics_dict['per_sample_cosine'],
+                    z_buffer_metrics_dict['per_sample_std'],
+                    z_buffer_metrics_dict['per_sample_cosine'],
+                ), dim=1).tolist()
+                csv_path = os.path.join(os.path.dirname(self.e_save_pth),
+                                        f'buffer_metrics_exp{exp_idx}_step{tr_step}.csv')
+                with open(csv_path, 'w', newline='') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['buffer_idx', 'stored_loss', 'checkpoint_loss',
+                                     'e_std_deviation', 'e_cosine_deviation',
+                                     'z_std_deviation', 'z_cosine_deviation'])
+                    writer.writerows((idx, *row) for idx, row in enumerate(rows))
 
             e_exp_metrics_dict_list = []
             z_exp_metrics_dict_list = []
@@ -122,6 +147,8 @@ class FeatureAnalyzer():
         encoder.train()
         if projector is not None:
             projector.train()
+        if predictor is not None:
+            predictor.train(predictor_training)
 
 
     def extract_write_final_metrics(self, exp_metrics_dict_list, buffer_metrics_dict, exp_idx, tr_step, folder):
@@ -230,7 +257,7 @@ class FeatureAnalyzer():
 
 
 
-    def extract_intermediate_metrics(self, encoder, dataloader, projector=None):
+    def extract_intermediate_metrics(self, encoder, dataloader, projector=None, predictor=None):
         """
         Extract features and compute features space initial metrics for a given dataset.
 
@@ -238,6 +265,7 @@ class FeatureAnalyzer():
             encoder (nn.Module): Encoder model.
             dataloader (DataLoader): DataLoader for the dataset.
             projector (nn.Module, optional): Projector model. Defaults to None.
+            predictor (nn.Module, optional): SimSiam predictor for loss on the first two views.
 
             Returns:
             e_dict : dictionary containing the following keys:
@@ -264,6 +292,7 @@ class FeatureAnalyzer():
             e_std_list, e_mean_list, z_std_list, z_mean_list = [], [], [], []
             e_std_cosine_list, e_mean_cosine_list, z_std_cosine_list, z_mean_cosine_list = [], [], [], []
             e_mean_angle_list, z_mean_angle_list = [], []
+            loss_list = []
 
             # Extract features from current data
             for _, current_mbatch in enumerate(tqdm(dataloader)):
@@ -288,6 +317,14 @@ class FeatureAnalyzer():
 
                     if projector is not None:
                         z_views = projector(e_views)
+                        if predictor is not None:
+                            if z_views.size(0) < 2:
+                                raise ValueError('Checkpoint SimSiam loss requires at least two analysis views')
+                            # Match SimSiam.forward on the first two analysis views.
+                            p_views = predictor(z_views[:2])
+                            loss_list.append(-0.5 * (
+                                F.cosine_similarity(p_views[0], z_views[1], dim=0) +
+                                F.cosine_similarity(p_views[1], z_views[0], dim=0)))
                         # Compute mean and std of z_views
                         z_std_list.append(torch.std(z_views, correction=0))
                         z_mean_list.append(torch.mean(z_views, dim=0))
@@ -301,6 +338,8 @@ class FeatureAnalyzer():
 
             e_dict = {
                 "mean": torch.stack(e_mean_list, dim=0).cpu(),
+                "per_sample_std": torch.stack(e_std_list).cpu(),
+                "per_sample_cosine": torch.stack(e_mean_cosine_list).cpu(),
                 "mean_angle": torch.stack(e_mean_angle_list, dim=0).cpu() ,
                 "std": torch.mean(torch.stack(e_std_list), dim=0).cpu() ,
                 "mean_cosine": torch.mean(torch.stack(e_mean_cosine_list), dim=0).cpu() ,
@@ -310,11 +349,15 @@ class FeatureAnalyzer():
             if projector is not None:
                 z_dict = {
                     "mean": torch.stack(z_mean_list, dim=0).cpu() ,
+                    "per_sample_std": torch.stack(z_std_list).cpu(),
+                    "per_sample_cosine": torch.stack(z_mean_cosine_list).cpu(),
                     "mean_angle": torch.stack(z_mean_angle_list, dim=0).cpu() ,
                     "std": torch.mean(torch.stack(z_std_list), dim=0).cpu() ,
                     "mean_cosine": torch.mean(torch.stack(z_mean_cosine_list), dim=0).cpu() ,
                     "std_cosine": torch.mean(torch.stack(z_std_cosine_list), dim=0).cpu()   
                 }
+                if predictor is not None:
+                    z_dict['loss'] = torch.stack(loss_list).cpu()
             else:
                 z_dict = None
 
